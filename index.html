@@ -15183,43 +15183,70 @@ async function cloudDownloadOne(store){
 async function downloadAllFromCloud(opts){
   opts = opts || {};
   const onProgress = opts.onProgress || function(){};
+  const force = !!opts.force;                              // true = ignore what was downloaded before
+  const concurrency = Math.max(1, opts.concurrency || 6);  // how many modules to download at once
   const startedAt = Date.now();
   const remote = await cloudListRemote();
   const neverDownload = ['users', '_last_update', 'audit_log']; // users are managed per device; audit log has its own table
-  const stores = remote.map(function(r){ return r.store_key; }).filter(function(k){
-    if(!k || String(k).startsWith('nav_lock_') || neverDownload.indexOf(k) !== -1) return false;
-    if(_recentlySaved[k] && Date.now() < _recentlySaved[k]) return false; // just saved on this device
-    return true;
-  });
 
-  const results = [];
-  for(let i = 0; i < stores.length; i++){
-    const store = stores[i];
-    onProgress(i, stores.length, store);
-    const d = await cloudDownloadOne(store);
-    if(d.ok && d.missing){ results.push({ store:store, status:'skipped' }); continue; }
-    if(!d.ok){ results.push({ store:store, status:'failed', kb:d.kb || 0, error:d.error }); continue; }
+  // What this device already holds: when each module was last downloaded, and how big it was
+  let stamps = {}, sizes = {};
+  try{ stamps = JSON.parse(localStorage.getItem('_storeStamps') || '{}') || {}; }catch(e){ stamps = {}; }
+  try{ sizes = JSON.parse(localStorage.getItem('_storeSizes') || '{}') || {}; }catch(e){ sizes = {}; }
+  const keep = function(name, obj){ try{ localStorage.setItem(name, JSON.stringify(obj)); }catch(e){} };
 
-    let value = d.value;
-    // Same protection as the normal load: keep records saved offline that are not online yet
-    if(typeof _offlineSaved !== 'undefined' && _offlineSaved[store] && Array.isArray(value) && Array.isArray(_store[store])){
-      const ids = new Set(value.map(function(r){ return r && r.id; }));
-      const offline = _store[store].filter(function(r){ return r && r.id && !ids.has(r.id); });
-      if(offline.length){ value = value.concat(offline); sbSet(store, value); }
-      delete _offlineSaved[store];
+  const results = [], todo = [];
+  remote.forEach(function(r){
+    const k = r.store_key;
+    if(!k || String(k).startsWith('nav_lock_') || neverDownload.indexOf(k) !== -1) return;
+    if(_recentlySaved[k] && Date.now() < _recentlySaved[k]) return;           // just saved on this device
+    if(!force && stamps[k] && stamps[k] === r.updated_at && !cloudValueIsEmpty(_store[k])){
+      results.push({ store:k, status:'unchanged' }); return;                    // nothing new online
     }
-    _store[store] = value;
-    idbPut(store, value);
-    results.push({ store:store, status:'ok', kb:d.kb, count:Array.isArray(value) ? value.length : null });
+    todo.push({ store:k, stamp:r.updated_at });
+  });
+  // smallest first, so most of the platform fills in quickly and one huge module never holds up the rest
+  todo.sort(function(a, b){ return (sizes[a.store] || 0) - (sizes[b.store] || 0); });
+
+  const total = todo.length; let done = 0, next = 0;
+  onProgress(0, total, '');
+  async function worker(){
+    while(next < todo.length){
+      const job = todo[next++];
+      const d = await cloudDownloadOne(job.store);
+      done++;
+      if(d.ok && d.missing){
+        results.push({ store:job.store, status:'skipped' });
+      }else if(!d.ok){
+        results.push({ store:job.store, status:'failed', kb:d.kb || 0, error:d.error });
+      }else{
+        let value = d.value;
+        // Same protection as the normal load: keep records saved offline that are not online yet
+        if(typeof _offlineSaved !== 'undefined' && _offlineSaved[job.store] && Array.isArray(value) && Array.isArray(_store[job.store])){
+          const ids = new Set(value.map(function(r){ return r && r.id; }));
+          const offline = _store[job.store].filter(function(r){ return r && r.id && !ids.has(r.id); });
+          if(offline.length){ value = value.concat(offline); sbSet(job.store, value); }
+          delete _offlineSaved[job.store];
+        }
+        _store[job.store] = value;
+        idbPut(job.store, value);
+        stamps[job.store] = job.stamp; sizes[job.store] = d.kb || 0;
+        keep('_storeStamps', stamps); keep('_storeSizes', sizes);
+        results.push({ store:job.store, status:'ok', kb:d.kb, count:Array.isArray(value) ? value.length : null });
+      }
+      onProgress(done, total, job.store);
+    }
   }
-  onProgress(stores.length, stores.length, '');
+  const pool = [];
+  for(let i = 0; i < Math.min(concurrency, todo.length); i++) pool.push(worker());
+  await Promise.all(pool);
 
   const failedCount = results.filter(function(r){ return r.status === 'failed'; }).length;
-  if(!failedCount && results.some(function(r){ return r.status === 'ok'; })){
+  if(!failedCount && results.some(function(r){ return r.status === 'ok' || r.status === 'unchanged'; })){
     localStorage.setItem('_lastFullSync', String(startedAt)); // normal quick updates can take over from here
     _supabaseIsEmpty = false;
   }
-  return { results:results, startedAt:startedAt, remoteCount:remote.length };
+  return { results:results, startedAt:startedAt, remoteCount:remote.length, total:total, seconds:Math.round((Date.now() - startedAt) / 100) / 10 };
 }
 
 function showCloudDownloadReport(report, errorMessage){
@@ -15229,16 +15256,18 @@ function showCloudDownloadReport(report, errorMessage){
     html += '<div style="background:#fef3c7;border:1px solid #d97706;border-radius:8px;padding:10px 12px"><b>⚠️ Could not reach the online storage.</b><br>Check this device\'s internet connection, then tap Try again.<br><span style="font-size:11.5px;color:var(--txt2)">' + cloudEsc(errorMessage) + '</span></div>';
   }else{
     const ok = report.results.filter(function(r){ return r.status === 'ok'; });
+    const same = report.results.filter(function(r){ return r.status === 'unchanged'; });
     const failed = report.results.filter(function(r){ return r.status === 'failed'; });
     const nice = function(s){ return cloudEsc(String(s).replace(/_/g, ' ')); };
+    const took = (report.seconds != null) ? ' · took ' + report.seconds + ' s' : '';
     if(!report.remoteCount){
       html += '<div style="background:#fef3c7;border:1px solid #d97706;border-radius:8px;padding:10px 12px"><b>The online storage is empty.</b><br>There is nothing to download. Upload from the device that has your data first.</div>';
       btns = [];
     }else if(!failed.length){
-      html += '<div style="background:#dcfce7;border:1px solid #16a34a;border-radius:8px;padding:10px 12px"><b>✅ This device now matches the online storage.</b><br>' + ok.length + ' module(s) downloaded.</div>';
+      html += '<div style="background:#dcfce7;border:1px solid #16a34a;border-radius:8px;padding:10px 12px"><b>✅ This device now matches the online storage.</b><br>' + ok.length + ' module(s) downloaded' + (same.length ? ', ' + same.length + ' already up to date' : '') + took + '.</div>';
       btns = [];
     }else{
-      html += '<div style="background:#fef3c7;border:1px solid #d97706;border-radius:8px;padding:10px 12px"><b>⚠️ ' + failed.length + ' module(s) could not be downloaded.</b><br>' + ok.length + ' downloaded fine. Tap Try again, or send the reasons below to Erick.</div>';
+      html += '<div style="background:#fef3c7;border:1px solid #d97706;border-radius:8px;padding:10px 12px"><b>⚠️ ' + failed.length + ' module(s) could not be downloaded.</b><br>' + ok.length + ' downloaded fine' + (same.length ? ', ' + same.length + ' already up to date' : '') + took + '. Tap Try again — only the modules that failed are downloaded again.</div>';
       html += '<div style="margin:10px 0 6px;font-weight:700">Did not download:</div><ul style="margin:0 0 8px 18px">';
       failed.forEach(function(r){
         html += '<li><b>' + nice(r.store) + '</b>' + (r.kb ? ' <span style="color:var(--txt2)">(' + r.kb + ' KB)</span>' : '') + '<br><span style="font-size:11.5px;color:var(--txt2)">' + cloudEsc(r.error) + '</span></li>';
@@ -15250,17 +15279,20 @@ function showCloudDownloadReport(report, errorMessage){
   showViewModal('Download from cloud', '', html, btns);
 }
 
-async function runDownloadAllFromCloud(){
+async function runDownloadAllFromCloud(force){
   const body = document.getElementById('view-body');
   const footer = document.getElementById('view-footer');
   if(footer) footer.innerHTML = '<button class="btn" onclick="closeModal(\'m-view\')">Close</button>';
-  if(body) body.innerHTML = '<div style="padding:24px;text-align:center"><div style="font-size:30px;margin-bottom:8px">⬇️</div><div style="font-weight:700;margin-bottom:6px">Downloading…</div><div id="cloud-download-progress" style="font-size:12.5px;color:var(--txt2)">Starting…</div><div style="font-size:11.5px;color:var(--txt2);margin-top:10px">Please keep this page open until it finishes.</div></div>';
+  if(body) body.innerHTML = '<div style="padding:24px;text-align:center"><div style="font-size:30px;margin-bottom:8px">⬇️</div><div style="font-weight:700;margin-bottom:6px">Downloading…</div><div id="cloud-download-progress" style="font-size:12.5px;color:var(--txt2)">Checking what has changed…</div><div style="height:6px;background:#e5e7eb;border-radius:4px;margin:12px 0 4px;overflow:hidden"><div id="cloud-download-bar" style="height:100%;width:3%;background:#0d6f5b;transition:width .2s"></div></div><div style="font-size:11.5px;color:var(--txt2);margin-top:10px">Please keep this page open until it finishes.</div></div>';
   let report;
   try{
     report = await downloadAllFromCloud({
+      force: force === true,
       onProgress: function(i, n, store){
         const el = document.getElementById('cloud-download-progress');
-        if(el) el.textContent = n ? ('Downloading ' + Math.min(i + 1, n) + ' of ' + n + (store ? ' — ' + String(store).replace(/_/g, ' ') : '')) : '';
+        const bar = document.getElementById('cloud-download-bar');
+        if(el) el.textContent = n ? ('Downloaded ' + i + ' of ' + n + (store ? ' — ' + String(store).replace(/_/g, ' ') : '')) : 'Everything is already up to date';
+        if(bar) bar.style.width = (n ? Math.max(3, Math.round(i / n * 100)) : 100) + '%';
       }
     });
   }catch(e){
@@ -15269,20 +15301,25 @@ async function runDownloadAllFromCloud(){
   }
   if(report.results.some(function(r){ return r.status === 'ok'; })){
     try{ renderPage(currentPage); updateBadges(); loadSettings(); }catch(e){}
-    if(!report.results.some(function(r){ return r.status === 'failed'; })){
-      _syncReady = true;
-      subscribeToChanges(); // live updates from other devices
-    }
+  }
+  if(!report.results.some(function(r){ return r.status === 'failed'; }) && report.results.length){
+    _syncReady = true;
+    subscribeToChanges(); // live updates from other devices
   }
   showCloudDownloadReport(report);
 }
 
 function confirmDownloadAllFromCloud(){
   const html = '<div style="font-size:13px;line-height:1.6">'
-    + '<p>This replaces the data on <b>this device</b> with the copy in the online storage. Use it when this device shows empty or old data.</p>'
-    + '<p style="margin-top:8px;color:var(--txt2)">If you entered anything on this device that was never uploaded, tap <b>Upload everything to cloud</b> (or Export) first, or it will be replaced.</p>'
+    + '<p>This brings the data on <b>this device</b> in line with the online storage. Use it when this device shows empty or old data.</p>'
+    + '<p style="margin-top:8px"><b>Download now</b> is the quick option: it only downloads the modules that are new or changed online (or missing here), several at a time.</p>'
+    + '<p style="margin-top:8px"><b>Full re-download</b> replaces every module on this device with the online copy. It is slower.</p>'
+    + '<p style="margin-top:8px;color:var(--txt2)">If you entered anything on this device that was never uploaded, tap <b>Upload everything to cloud</b> (or Export) first, or it can be replaced.</p>'
     + '</div>';
-  showViewModal('Download everything from cloud', '', html, [{ label:'⬇ Download now', cls:'primary', fn:'runDownloadAllFromCloud()' }]);
+  showViewModal('Download everything from cloud', '', html, [
+    { label:'⬇ Download now (quick)', cls:'primary', fn:'runDownloadAllFromCloud(false)' },
+    { label:'Full re-download', cls:'', fn:'runDownloadAllFromCloud(true)' }
+  ]);
 }
 
 // Automatic safety net: when the normal all-in-one load fails or is too slow,
