@@ -2315,9 +2315,12 @@ function deleteRecord(store, id, renderFn, label){
       closeModal('m-confirm-delete');
       const delRec = DB.get(store).find(r=>r.id===id);
       auditLog('DELETE', store, id, delRec ? JSON.stringify({period:delRec.period,name:delRec.name,date:delRec.date}).replace(/[{}]/g,'') : 'Record deleted');
-      DB.set(store, DB.get(store).filter(r=>r.id!==id));
-      DB.del('att_'+store+'_'+id);
-      sbSet(store, DB.get(store));
+      if(store === 'users'){ usersDeleteSafely(id); }
+      else {
+        DB.set(store, DB.get(store).filter(r=>r.id!==id));
+        DB.del('att_'+store+'_'+id);
+        sbSet(store, DB.get(store));
+      }
       renderFn();
       updateBadges();
       toast('🗑 Record deleted','info');
@@ -2389,11 +2392,10 @@ function saveUser(){
   else if(id){ const ex=users.find(u=>u.id===id); if(ex) rec.password=ex.password; }
   const idx = users.findIndex(u=>u.id===rec.id);
   if(idx>=0) users[idx]={...users[idx],...rec}; else users.push(rec);
-  DB.set('users',users);
-  sbSet('users',users);
-  closeModal('m-user');
-  renderAdmin();
-  toast('✅ User saved','success');
+  usersStoreLocal(users); usersDirtyAdd(rec.id); usersPendingSet(true);
+        closeModal('m-user');
+        renderAdmin();
+        usersSyncAfterSave();
 }
 
 // ============================================================
@@ -5602,7 +5604,7 @@ function saveSettings(){
 // USERS / LOGIN
 // ============================================================
 let currentUser = null;
-function doLogin(){
+function doLoginCore(){
   const user=v('li-user').trim(), pass=v('li-pass');
   var users=DB.get('users');
   // Hardcoded fallback credentials in case Supabase users are out of sync
@@ -5623,7 +5625,7 @@ function doLogin(){
   if(_sbn) _sbn.textContent=match.name||'';
   if(_sbr) _sbr.textContent=match.role||'';
   if(_sba) _sba.textContent=(match.name||'EH').split(' ').map(function(w){return w[0];}).join('').slice(0,2).toUpperCase();
-  DB.set('users',users);
+  usersStoreLocal(users); usersTouchLastLogin(match);
   // Save session for persistence across refreshes
   var sessData = JSON.stringify({id:match.id,name:match.name,username:match.username,role:match.role,status:match.status});
   sessionStorage.setItem('ehp_session', match.id);
@@ -6123,7 +6125,7 @@ function doPasswordReset(){
   const idx = users.findIndex(u=>u.id===_fpTargetUser.id);
   if(idx >= 0){
     users[idx].password = btoa(pw1);
-    DB.set('users', users);
+    usersStoreLocal(users); usersDirtyAdd(users[idx].id); usersPendingSet(true); usersSyncAfterSave(true);
   }
   closeForgotPassword();
   // Show success on login page
@@ -7263,6 +7265,7 @@ function updateOfflineBadge(){
 
 // Run backup check after login
 function afterLoginTasks(){
+  try{ refreshUsersFromCloud(); }catch(e){}
   setTimeout(checkBackupReminder, 5000); // check 5 seconds after login
   setTimeout(checkIPCOverdueNotifications, 7000); // check IPC corrective actions overdue
 }
@@ -14997,7 +15000,7 @@ function cloudClearQueued(store){
 async function uploadAllToCloud(opts){
   opts = opts || {};
   const onProgress = opts.onProgress || function(){};
-  const neverUpload = ['_last_update', 'audit_log']; // audit log lives in its own table
+  const neverUpload = ['_last_update', 'audit_log', 'users']; // audit log has its own table; users are synced safely (below)
   let keys = (opts.keys || Object.keys(_store)).filter(function(k){
     return k && !String(k).startsWith('nav_lock_') && neverUpload.indexOf(k) === -1;
   });
@@ -15063,6 +15066,10 @@ async function uploadAllToCloud(opts){
     }catch(e){ verified = false; }
   }
 
+  if(!opts.keys || opts.keys.indexOf('users') !== -1){
+    const ur = await syncUsersToCloud({ rescue:true });
+    results.push({ store:'users', status:ur.ok ? 'ok' : 'failed', kb:0, error:ur.error });
+  }
   // Tell the other devices to refresh now
   if(results.some(function(r){ return r.status === 'ok'; })){
     try{ await broadcastUpdate(); }catch(e){}
@@ -15241,6 +15248,7 @@ async function downloadAllFromCloud(opts){
   for(let i = 0; i < Math.min(concurrency, todo.length); i++) pool.push(worker());
   await Promise.all(pool);
 
+  try{ await refreshUsersFromCloud(); }catch(e){}   // the user list is refreshed safely, not overwritten
   const failedCount = results.filter(function(r){ return r.status === 'failed'; }).length;
   if(!failedCount && results.some(function(r){ return r.status === 'ok' || r.status === 'unchanged'; })){
     localStorage.setItem('_lastFullSync', String(startedAt)); // normal quick updates can take over from here
@@ -16630,6 +16638,172 @@ STDREP.stock = {
     return { figures:figures, tables:tables, findings:findings, suggest:suggest };
   }
 };
+
+
+// ══════════════════════════════════════════════════════════════════════════
+// RELIABLE USER SYNC
+// Problems fixed:
+//  1. Login only looked at this device's own copy of the users, so a user created on
+//     another device was "wrong username or password" until that device happened to
+//     receive the list. Login now checks the online list before refusing.
+//  2. Every login uploaded this device's WHOLE user list. A device that had not yet
+//     received a new user therefore overwrote the online list and erased that user for
+//     everyone. Only the user actually added / changed / deleted is written back now.
+//  3. Saving a user swallowed upload errors. You are now told whether it reached the
+//     online storage, and it retries automatically if it did not.
+// The online list is the master copy. This device's own changes are remembered until
+// they have reached it.
+// ══════════════════════════════════════════════════════════════════════════
+
+function usersKey(u){ return (u && u.id) ? 'id:' + u.id : 'un:' + String((u && u.username) || '').toLowerCase(); }
+function usersLsGet(k, fallback){ try{ const x = JSON.parse(localStorage.getItem(k)); return x == null ? fallback : x; }catch(e){ return fallback; } }
+function usersLsSet(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+function usersPendingGet(){ try{ return localStorage.getItem('ehp_users_pending') === '1'; }catch(e){ return false; } }
+function usersPendingSet(on){ try{ if(on) localStorage.setItem('ehp_users_pending', '1'); else localStorage.removeItem('ehp_users_pending'); }catch(e){} }
+function usersDirtyAdd(id){ if(!id) return; const d = usersLsGet('ehp_users_dirty', []); if(d.indexOf(id) === -1){ d.push(id); usersLsSet('ehp_users_dirty', d); } }
+function usersDeletedAdd(id){ if(!id) return; const d = usersLsGet('ehp_users_deleted', []); if(d.indexOf(id) === -1){ d.push(id); usersLsSet('ehp_users_deleted', d); } }
+function usersStoreLocal(list){ _store.users = list; idbPut('users', list); }
+
+// Online list = master. This device's own pending changes are applied on top of it.
+function usersMergeLists(cloud, local, dirty, deleted, rescue){
+  const out = Array.isArray(cloud) ? cloud.slice() : [];
+  const idx = {}; out.forEach(function(u, i){ idx[usersKey(u)] = i; });
+  (Array.isArray(local) ? local : []).forEach(function(u){
+    const k = usersKey(u);
+    if(idx[k] !== undefined){ if(dirty.indexOf(u.id) !== -1) out[idx[k]] = u; }            // changed here: this version wins
+    else if(dirty.indexOf(u.id) !== -1 || rescue){ idx[k] = out.length; out.push(u); }       // created here and not online yet
+  });
+  return out.filter(function(u){ return deleted.indexOf(u.id) === -1; });
+}
+
+async function usersReadCloud(fast){
+  if(!fast) return cloudReadStore('users');
+  const res = await _supabase.from('eh_data').select('value').eq('store_key', 'users');
+  if(res.error) throw new Error(res.error.message || String(res.error));
+  if(!res.data || !res.data.length) return null;
+  try{ return JSON.parse(res.data[0].value); }catch(e){ throw new Error('the online user list is unreadable'); }
+}
+
+// The only way this device writes the user list online: read it, apply our own changes, write it back.
+async function syncUsersToCloud(opts){
+  opts = opts || {};
+  try{
+    const cloud = await usersReadCloud(opts.fast);
+    const local = DB.get('users');
+    const dirty = usersLsGet('ehp_users_dirty', []), deleted = usersLsGet('ehp_users_deleted', []);
+    const rescue = !!opts.rescue || !Array.isArray(cloud) || !cloud.length;
+    const merged = usersMergeLists(cloud, local, dirty, deleted, rescue);
+    if(!(Array.isArray(cloud) && JSON.stringify(cloud) === JSON.stringify(merged))){
+      const up = await cloudUploadOne('users', merged);
+      if(!up.ok) return { ok:false, error:up.error };
+    }
+    usersStoreLocal(merged); cloudClearQueued('users');
+    usersPendingSet(false); usersLsSet('ehp_users_dirty', []); usersLsSet('ehp_users_deleted', []);
+    try{ await broadcastUpdate(); }catch(e){}
+    return { ok:true, count:merged.length };
+  }catch(e){ return { ok:false, error:(e && e.message) ? e.message : String(e) }; }
+}
+
+var _usersRefreshBusy = false;
+// Brings this device's user list in line with the online one (or sends our own pending changes).
+async function refreshUsersFromCloud(opts){
+  opts = opts || {};
+  if(_usersRefreshBusy) return { ok:true, busy:true };
+  _usersRefreshBusy = true;
+  try{
+    // an older queued copy must never overwrite the online list
+    if(_offlineQueue.some(function(q){ return q.store === 'users'; })){ cloudClearQueued('users'); usersPendingSet(true); }
+    const migrated = localStorage.getItem('ehp_users_migrated') === '1';
+    if(usersPendingGet() || !migrated){
+      // one-off on each device: also rescue any user that exists only here (lost by the old overwrite bug)
+      const r = await syncUsersToCloud({ rescue:!migrated, fast:opts.fast });
+      if(r.ok && !migrated){ try{ localStorage.setItem('ehp_users_migrated', '1'); }catch(e){} }
+      return r.ok ? { ok:true, changed:true } : { ok:false, error:r.error };
+    }
+    const cloud = await usersReadCloud(opts.fast);
+    if(!Array.isArray(cloud) || !cloud.length) return { ok:true, changed:false };
+    if(JSON.stringify(DB.get('users')) === JSON.stringify(cloud)) return { ok:true, changed:false };
+    usersStoreLocal(cloud);
+    return { ok:true, changed:true };
+  }catch(e){
+    return { ok:false, error:(e && e.message) ? e.message : String(e) };
+  }finally{ _usersRefreshBusy = false; }
+}
+
+var _usersSyncTimer = null;
+function usersSyncSoon(){ clearTimeout(_usersSyncTimer); _usersSyncTimer = setTimeout(function(){ syncUsersToCloud(); }, 400); }
+
+async function usersSyncAfterSave(quiet){
+  const r = await syncUsersToCloud();
+  if(r.ok){ if(!quiet) toast('✅ User saved — available on all devices', 'success'); }
+  else toast('⚠️ User saved on this device only. It will upload automatically when the connection is back.', 'warning');
+}
+
+function usersDeleteSafely(id){
+  usersStoreLocal(DB.get('users').filter(function(u){ return u.id !== id; }));
+  usersDeletedAdd(id); usersPendingSet(true);
+  syncUsersToCloud().then(function(r){
+    if(!r.ok) toast('⚠️ User removed on this device only. It will be removed online when the connection is back.', 'warning');
+  });
+}
+
+// Records the login time online without touching anything else in the list
+async function usersTouchLastLogin(match){
+  try{
+    if(!match || !match.id) return;
+    const cloud = await usersReadCloud(true);
+    if(!Array.isArray(cloud)) return;
+    const i = cloud.findIndex(function(u){ return u.id === match.id; });
+    if(i < 0 || cloud[i].lastLogin === match.lastLogin) return;
+    cloud[i] = Object.assign({}, cloud[i], { lastLogin:match.lastLogin });
+    await cloudUploadOne('users', cloud);
+  }catch(e){}
+}
+
+// Login: if this device does not know the user yet, check the online list before refusing.
+var _loginBusy = false;
+async function doLogin(){
+  if(_loginBusy) return;
+  _loginBusy = true;
+  const btn = document.querySelector('#login-screen .login-btn');
+  const btnText = btn ? btn.textContent : '';
+  const errEl = document.getElementById('login-err');
+  try{
+    const user = (document.getElementById('li-user') || {}).value || '';
+    const pass = (document.getElementById('li-pass') || {}).value || '';
+    const u = user.trim();
+    const known = DB.get('users').some(function(x){ return x.username === u && x.status === 'Active' && x.password === btoa(pass); });
+    let cloudFailed = false;
+    const oldHint = document.getElementById('login-err-hint'); if(oldHint) oldHint.textContent = '';
+    if(!known){
+      if(btn){ btn.disabled = true; btn.textContent = 'Checking…'; }
+      const r = await Promise.race([refreshUsersFromCloud({ fast:true }), new Promise(function(res){ setTimeout(function(){ res({ ok:false, error:'timed out' }); }, 6000); })]);
+      cloudFailed = !r.ok;
+    }
+    doLoginCore();
+    if(cloudFailed && errEl && errEl.style.display === 'block'){
+      let hint = document.getElementById('login-err-hint');
+      if(!hint){ hint = document.createElement('div'); hint.id = 'login-err-hint'; hint.style.cssText = 'font-size:11.5px;margin-top:6px;font-weight:400'; errEl.appendChild(hint); }
+      hint.textContent = 'This device could not check the online list of users. If the user was just created on another device, check your internet connection and try again.';
+    }
+  }finally{
+    _loginBusy = false;
+    if(btn){ btn.disabled = false; btn.textContent = btnText; }
+  }
+}
+
+// Safety net: nothing may push a raw copy of the user list online any more.
+(function(){
+  const prev = sbSet;
+  sbSet = async function(store, value){
+    if(store === 'users'){ usersPendingSet(true); usersSyncSoon(); return; }
+    return prev.apply(this, arguments);
+  };
+})();
+
+// Keep this device's list fresh: shortly after the page opens, and when the connection returns.
+window.addEventListener('online', function(){ setTimeout(function(){ refreshUsersFromCloud(); }, 1500); });
+setTimeout(function(){ refreshUsersFromCloud(); }, 2500);
 
 </script>
 
